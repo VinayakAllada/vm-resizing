@@ -11,10 +11,6 @@ jobs:
       SNOW_INSTANCE: ${{ secrets.SNOW_INSTANCE }}
       SNOW_USERNAME: ${{ secrets.SNOW_USERNAME }}
       SNOW_PASSWORD: ${{ secrets.SNOW_PASSWORD }}
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
     steps:
       - name: Checkout Repository
@@ -29,11 +25,7 @@ jobs:
           echo "Change Request sys_id: ${{ github.event.client_payload.sys_id }}"
         shell: pwsh
 
-      - name: Azure Login
-        run: |
-          az login --service-principal -u $env:AZURE_CLIENT_ID -p $env:AZURE_CLIENT_SECRET --tenant $env:AZURE_TENANT_ID
-          az account set --subscription $env:AZURE_SUBSCRIPTION_ID
-        shell: pwsh
+
 
       - name: Execute Resize Script
         id: resize
