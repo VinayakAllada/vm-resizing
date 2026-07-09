@@ -1,0 +1,143 @@
+name: Automate VM Resize
+
+on:
+  repository_dispatch:
+    types: [resize-vm]
+
+jobs:
+  resize_vm:
+    runs-on: self-hosted
+    env:
+      SNOW_INSTANCE: ${{ secrets.SNOW_INSTANCE }}
+      SNOW_USERNAME: ${{ secrets.SNOW_USERNAME }}
+      SNOW_PASSWORD: ${{ secrets.SNOW_PASSWORD }}
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v3
+
+      - name: Print Received Payload
+        run: |
+          echo "VM Name: ${{ github.event.client_payload.vm_name }}"
+          echo "Resource Group: ${{ github.event.client_payload.resource_group }}"
+          echo "Target Size: ${{ github.event.client_payload.target_size }}"
+          echo "CI sys_id: ${{ github.event.client_payload.ci_sys_id }}"
+          echo "Change Request sys_id: ${{ github.event.client_payload.sys_id }}"
+        shell: pwsh
+
+      - name: Azure Login
+        run: |
+          az login --service-principal -u $env:AZURE_CLIENT_ID -p $env:AZURE_CLIENT_SECRET --tenant $env:AZURE_TENANT_ID
+          az account set --subscription $env:AZURE_SUBSCRIPTION_ID
+        shell: pwsh
+
+      - name: Execute Resize Script
+        id: resize
+        run: |
+          try {
+              $vmName = "${{ github.event.client_payload.vm_name }}"
+              $rg = "${{ github.event.client_payload.resource_group }}"
+              $targetSize = "${{ github.event.client_payload.target_size }}"
+              
+              # Run the PowerShell script
+              & .\scripts\resize.ps1 -ResourceGroup $rg -VmName $vmName -TargetSize $targetSize
+              
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Resize script exited with error code $LASTEXITCODE"
+              }
+              
+              echo "RESIZE_STATUS=Success" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } catch {
+              Write-Error $_
+              echo "RESIZE_STATUS=Failed" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              exit 1
+          }
+        shell: pwsh
+
+      - name: Update CMDB CI Size in ServiceNow
+        if: success()
+        run: |
+          $ciSysId = "${{ github.event.client_payload.ci_sys_id }}"
+          $targetSize = "${{ github.event.client_payload.target_size }}"
+          $instance = $env:SNOW_INSTANCE
+          
+          if (-not $ciSysId) {
+              Write-Host "No CI sys_id provided, skipping CMDB update."
+              exit 0
+          }
+
+          $url = "https://$instance.service-now.com/api/now/table/cmdb_ci_vm_instance/$ciSysId"
+          $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(("{0}:{1}" -f $env:SNOW_USERNAME, $env:SNOW_PASSWORD)))
+          
+          $headers = @{
+              Authorization = ("Basic {0}" -f $base64AuthInfo)
+              Accept        = "application/json"
+              "Content-Type" = "application/json"
+          }
+
+          # Update the attributes related to size
+          $body = @{
+              cpu_type = $targetSize
+              cpus = ""  # You could dynamically look this up if needed
+              ram = ""
+          } | ConvertTo-Json
+
+          try {
+              $response = Invoke-RestMethod -Uri $url -Method Patch -Headers $headers -Body $body
+              Write-Host "CMDB CI Updated Successfully."
+              $response | ConvertTo-Json -Depth 3 | Write-Host
+          } catch {
+              Write-Error "Failed to update CMDB CI."
+              Write-Error $_.Exception.Message
+          }
+        shell: pwsh
+
+      - name: Close Ticket in ServiceNow
+        if: always()
+        run: |
+          $sysId = "${{ github.event.client_payload.sys_id }}"
+          $instance = $env:SNOW_INSTANCE
+          $status = $env:RESIZE_STATUS
+          $targetSize = "${{ github.event.client_payload.target_size }}"
+          
+          if (-not $sysId) {
+              Write-Host "No sys_id provided, skipping ticket update."
+              exit 0
+          }
+
+          $url = "https://$instance.service-now.com/api/now/table/change_request/$sysId"
+          $base64AuthInfo = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(("{0}:{1}" -f $env:SNOW_USERNAME, $env:SNOW_PASSWORD)))
+          
+          $headers = @{
+              Authorization = ("Basic {0}" -f $base64AuthInfo)
+              Accept        = "application/json"
+              "Content-Type" = "application/json"
+          }
+
+          $workNotes = "Automated VM Resize Completed.`n"
+          $workNotes += "Target Size: $targetSize`n"
+          $workNotes += "Status: $status`n"
+          if ($status -eq "Success") {
+              $workNotes += "CMDB CI successfully updated with new size attributes."
+          }
+
+          $body = @{
+              work_notes = $workNotes
+              # Depending on ITIL config, closing via API might be blocked. 
+              # If not blocked, uncomment the state update below:
+              # state = 3  # Closed Complete
+          } | ConvertTo-Json
+
+          try {
+              $response = Invoke-RestMethod -Uri $url -Method Patch -Headers $headers -Body $body
+              Write-Host "Ticket Updated Successfully."
+              $response | ConvertTo-Json -Depth 3 | Write-Host
+          } catch {
+              Write-Error "Failed to update ticket."
+              Write-Error $_.Exception.Message
+          }
+        shell: pwsh
